@@ -78,7 +78,10 @@ impl<'a> System<'a> {
             .collect::<Result<_>>()?;
         let mut rows = Vec::new();
         for (t, d) in c.demand.iter().enumerate() {
-            let load = d.iter().sum();
+            let load: f64 = d.iter().sum();
+            if !load.is_finite() {
+                return Err("demand overflow".into());
+            }
             rows.push(Row {
                 t,
                 weights: vec![1.; b],
@@ -113,49 +116,70 @@ impl<'a> System<'a> {
         };
         let before = self.rows.len();
         let mut injection = vec![0.; self.b];
-        let mut f = vec![0.; g.ptdf.len()];
-        let mut post = f.clone();
-        for (t, d) in self.c.demand.iter().enumerate() {
-            for (a, b) in injection.iter_mut().zip(d) {
-                *a = -b
-            }
-            for (p, s) in self.c.plants.iter().zip(x) {
-                injection[p.bus] += s[t]
-            }
-            for (flow, h) in f.iter_mut().zip(&g.ptdf) {
-                *flow = dot(h, &injection)
+        let mut base = vec![[0.; TILE]; g.ptdf.len()];
+        for (chunk, demands) in self.c.demand.chunks(TILE).enumerate() {
+            for (j, d) in demands.iter().enumerate() {
+                for (a, b) in injection.iter_mut().zip(d) {
+                    *a = -b
+                }
+                for (p, s) in self.c.plants.iter().zip(x) {
+                    injection[p.bus] += s[chunk * TILE + j]
+                }
+                for (flow, h) in base.iter_mut().zip(&g.ptdf) {
+                    flow[j] = dot(h, &injection);
+                    if !flow[j].is_finite() {
+                        return Err("base flow overflow".into());
+                    }
+                }
             }
             for k in 0..=g.outages.len() {
-                let (flows, limits) = if k == 0 {
-                    (f.as_slice(), &g.normal)
+                let limits = if k == 0 { &g.normal } else { &g.emergency };
+                let peak = if k == 0 {
+                    [INF; TILE]
                 } else {
-                    post_flows(&f, &g.lodf[k - 1], f[g.outages[k - 1]], &mut post);
-                    (post.as_slice(), &g.emergency)
+                    screen_tile(&base, &g.lodf[k - 1], &base[g.outages[k - 1]], limits)
                 };
-                for (l, (&flow, &limit)) in flows.iter().zip(limits).enumerate() {
-                    if flow.abs() <= limit + EPS {
+                for (j, d) in demands.iter().enumerate() {
+                    if peak[j] <= EPS {
                         continue;
                     }
-                    if !self.seen.insert((t, k, l)) {
-                        return Err(format!(
-                            "persistent flow violation at hour {t}, scenario {k}, line {l}"
-                        ));
-                    }
-                    let mut weights = g.ptdf[l].clone();
-                    if k != 0 {
-                        for (w, h) in weights.iter_mut().zip(&g.ptdf[g.outages[k - 1]]) {
-                            *w += g.lodf[k - 1][l] * h
+                    let t = chunk * TILE + j;
+                    for (l, (&limit, f)) in limits.iter().zip(&base).enumerate() {
+                        let flow = if k == 0 {
+                            f[j]
+                        } else {
+                            f[j] + base[g.outages[k - 1]][j] * g.lodf[k - 1][l]
+                        };
+                        if !flow.is_finite() {
+                            return Err("post-contingency flow overflow".into());
                         }
+                        if flow.abs() - limit <= EPS {
+                            continue;
+                        }
+                        if !self.seen.insert((t, k, l)) {
+                            return Err(format!(
+                                "persistent flow violation at hour {t}, scenario {k}, line {l}"
+                            ));
+                        }
+                        let mut weights = g.ptdf[l].clone();
+                        if k != 0 {
+                            for (w, h) in weights.iter_mut().zip(&g.ptdf[g.outages[k - 1]]) {
+                                *w += g.lodf[k - 1][l] * h
+                            }
+                        }
+                        let load = dot(&weights, d);
+                        if !load.is_finite() {
+                            return Err("cut overflow".into());
+                        }
+                        self.rows.push(Row {
+                            t,
+                            weights,
+                            spin: 0.,
+                            supp: 0.,
+                            lo: load - limit,
+                            hi: load + limit,
+                        });
                     }
-                    let load = dot(&weights, d);
-                    self.rows.push(Row {
-                        t,
-                        weights,
-                        spin: 0.,
-                        supp: 0.,
-                        lo: load - limit,
-                        hi: load + limit,
-                    });
                 }
             }
         }
@@ -206,6 +230,7 @@ impl<'a> System<'a> {
                     Some(Solution {
                         x: vec![],
                         cost: sol.cost,
+                        lower: lp.cost,
                         dual: values,
                     })
                 } else {
@@ -215,21 +240,36 @@ impl<'a> System<'a> {
             }
         }
     }
-    fn master(&self, pool: &[Vec<Column>]) -> Result<(Solution, Vec<Vec<f64>>)> {
+    fn master(&self, pool: &[Vec<Column>], seed: &[Vec<f64>]) -> Result<(Solution, Vec<Vec<f64>>)> {
         let mut m = Model::default();
         let mut ids = Vec::new();
         for group in pool {
             let a: Terms = group
                 .iter()
-                .map(|col| (m.var(col.cost, INF, false), 1.))
+                .enumerate()
+                .map(|(j, col)| (m.var(if j == 0 { 0. } else { col.cost }, INF, false), 1.))
                 .collect();
             ids.push(a.clone());
             m.eq(a, 1.);
         }
+        // Keep the entire economic dispatch polytope for the incumbent
+        // commitment, scaled by its mixing weight. This gives the first
+        // master meaningful marginal prices even with a single schedule.
+        let offsets: Vec<_> = self
+            .local
+            .iter()
+            .enumerate()
+            .map(|(i, p)| m.dispatch_copy(&p.m, &seed[i], ids[i][0].0))
+            .collect();
+        let system_start = m.rows.len();
         for r in &self.rows {
             let mut a = vec![];
             for (i, group) in pool.iter().enumerate() {
-                for (j, col) in group.iter().enumerate() {
+                a.extend(
+                    r.factors(self.c.plants[i].bus, self.n)
+                        .map(|(j, v)| (offsets[i] + j, v)),
+                );
+                for (j, col) in group.iter().enumerate().skip(1) {
                     let v = r.value(self.c.plants[i].bus, self.n, &col.x);
                     if v != 0. {
                         a.push((ids[i][j].0, v))
@@ -238,10 +278,12 @@ impl<'a> System<'a> {
             }
             m.row(r.lo, a, r.hi);
         }
-        let s = m.solve(&[])?;
+        let mut s = m.solve(&[])?;
+        s.dual.drain(pool.len()..system_start);
         let mut x = vec![vec![0.; 3 * self.n]; pool.len()];
         for (i, group) in pool.iter().enumerate() {
-            for (j, col) in group.iter().enumerate() {
+            x[i].copy_from_slice(&s.x[offsets[i]..offsets[i] + 3 * self.n]);
+            for (j, col) in group.iter().enumerate().skip(1) {
                 let lambda = s.x[ids[i][j].0];
                 for (v, y) in x[i].iter_mut().zip(&col.x) {
                     *v += lambda * y
@@ -291,7 +333,7 @@ pub fn solve(c: &Case) -> Result<Report> {
         let master = if let Some(s) = certificate.take() {
             s
         } else {
-            let (s, mix) = sys.master(&pool)?;
+            let (s, mix) = sys.master(&pool, &x)?;
             if sys.separate(&mix)? {
                 continue;
             }
@@ -305,7 +347,7 @@ pub fn solve(c: &Case) -> Result<Report> {
             let price = &prices[c.plants[i].bus];
             let best = local.m.solve(price)?;
             let rc = best.cost - master.dual[i];
-            bound += rc.min(0.);
+            bound += (best.lower - master.dual[i]).min(0.);
             if rc < -EPS {
                 improving = true;
                 pool[i].push(Column {
@@ -331,8 +373,32 @@ pub fn solve(c: &Case) -> Result<Report> {
             });
         }
         if !improving {
+            let cost = plants.iter().map(|p| p.cost).sum::<f64>();
+            let mut balance_error: f64 = 0.;
+            let mut reserve_shortfall: f64 = 0.;
+            for t in 0..n {
+                let generation = plants.iter().map(|p| p.mw[t]).sum::<f64>();
+                let spin = plants.iter().map(|p| p.spin[t]).sum::<f64>();
+                let supp = plants.iter().map(|p| p.supplemental[t]).sum::<f64>();
+                balance_error =
+                    balance_error.max((generation - c.demand[t].iter().sum::<f64>()).abs());
+                reserve_shortfall = reserve_shortfall
+                    .max(c.spin[t] - spin)
+                    .max(c.total_reserve[t] - spin - supp);
+            }
+            if balance_error > EPS
+                || reserve_shortfall > EPS
+                || master.cost > cost + EPS
+                || !bound.is_finite()
+            {
+                return Err("dispatch or pricing certificate failed".into());
+            }
             return Ok(Report {
-                cost: plants.iter().map(|p| p.cost).sum(),
+                balance_error,
+                reserve_shortfall,
+                pricing_gap: master.cost - bound,
+                make_whole: plants.iter().map(|p| p.make_whole).sum(),
+                cost,
                 hull_cost: master.cost,
                 dual_bound: bound,
                 uplift: plants.iter().map(|p| p.lost_opportunity).sum(),

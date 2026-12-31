@@ -114,7 +114,7 @@ pub fn build(p: &Plant, n: usize) -> Result<Local> {
                     );
                 }
                 if lag > u.min_down {
-                    for d in u.min_down + 1..=lag.min(t) {
+                    for d in u.min_down.saturating_add(1)..=lag.min(t) {
                         m.le(vec![(z, 1.), (ids[t - d][0], 1.)], 1.)
                     }
                     if lag > t && (on > 0. || age + t < lag) {
@@ -125,6 +125,10 @@ pub fn build(p: &Plant, n: usize) -> Result<Local> {
             m.eq(bands, 0.);
             let s = m.var(p.spin_offer, u.spin_cap, false);
             let r = m.var(p.supp_offer, u.supp_cap, false);
+            // Perspective bounds strengthen the relaxation for fractional
+            // commitment even when headroom exceeds the product-specific cap.
+            m.le(vec![(s, 1.), (y, -u.spin_cap)], 0.);
+            m.le(vec![(r, 1.), (y, -u.supp_cap)], 0.);
             balances[t].push((g, 1.));
             balances[n + t].push((s, 1.));
             balances[2 * n + t].push((r, 1.));

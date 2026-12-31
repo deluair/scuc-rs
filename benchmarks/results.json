@@ -1,75 +1,205 @@
 {
-  "host": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
-  "cpu": "Apple M5 Max",
-  "rust": "rustc 1.98.1 (48a229cea 2026-09-01)",
-  "clang": "Apple clang version 21.0.0 (clang-2100.3.34.2)",
-  "python": "3.13.18",
+  "run_utc": "2026-12-31T05:56:49Z",
+  "host": "macOS-27.3.1-arm64-arm-64bit",
+  "cpu": "Apple M4",
+  "cores": 10,
+  "ram_bytes": 17179869184,
+  "rust": "rustc 1.101.0 (4fe83d837 2026-12-22)",
+  "clang": "Apple clang version 21.0.0 (clang-2100.5.3.3)",
+  "python": "3.12.13",
   "numpy": "2.6.0",
   "scipy": "1.18.1",
-  "case": "MATPOWER/matpower/244995c665425097404df6e929fade55d53b7b3c/data/case118.m",
-  "lines": 186,
-  "non_islanding_outages": 177,
-  "kernel": "post_flows",
-  "warmups": 5,
-  "batch_size": 2000,
-  "batch_ns": {
-    "numpy": [
-      38555250,
-      29035750,
-      26231375,
-      25644417,
-      25974541,
-      25457541,
-      25425875,
-      25435958,
-      25878750,
-      25361250,
-      26520334
-    ],
-    "c": [
-      6417000,
-      6437000,
-      6986000,
-      7586000,
-      7703000,
-      6359000,
-      7553000,
-      9229000,
-      9009000,
-      11065000,
-      8295000
-    ],
-    "rust": [
-      6532125,
-      6460917,
-      6491708,
-      6426834,
-      6456916,
-      6450791,
-      6452209,
-      6433208,
-      6456292,
-      6458208,
-      6504250
-    ]
+  "R": "Rscript (R) version 4.6.2 (2026-10-29)",
+  "topology": "MATPOWER/matpower/244995c665425097404df6e929fade55d53b7b3c/data/case118.m",
+  "generator": "power-grid-lib/pglib-uc/39a7f38cf4703de92f0291f0c873c2e98c789301/rts_gmlc/2020-01-27.json",
+  "flags": {
+    "rust": "release -C target-cpu=native",
+    "c": "-O3 -mcpu=native -ffp-contract=off -pthread"
   },
-  "median_ns_per_sweep": {
-    "numpy": 12939.375,
-    "c": 3793.0,
-    "rust": 3228.458
+  "workers": {
+    "rust": 4,
+    "c": 4,
+    "numpy": 1,
+    "R": 1
   },
-  "sha256_le_f64": {
-    "numpy": "188bbd4a4af9cf28b60a83aa0ed2be12fd147d1d1e00080fb97904c461f7b6f5",
-    "c": "188bbd4a4af9cf28b60a83aa0ed2be12fd147d1d1e00080fb97904c461f7b6f5",
-    "rust": "188bbd4a4af9cf28b60a83aa0ed2be12fd147d1d1e00080fb97904c461f7b6f5"
+  "inputs": {
+    "balance.csv.gz": "443184c748c91222f4346f4e9d9ed868f5b1ca8a48d12671fc1a11ad3772a508",
+    "ercot_hourly_2025.csv": "7ff15391e0ea0ff50f24298d3a98f6972095cd49f5e2ae492b4737e8905de84b",
+    "pjm_hourly_2025.csv": "3371983e72c79b7cb89eba35afe283fd5b2a920195d5895cc5626bee0bb9aa17",
+    "fleet.json": "cbeb35677537720d18e69728b040fe0cd92dc86dac896ccb6100e39f49d0202f",
+    "case118.m": "bc2e6f22b4b9e776572885ee4b50e4f4ab2ee0c5577e9126e86d906f14c4b5f7",
+    "2020-01-27.json": "c6d81435e84898b71d0253aed0fb87449b957129f441d45b776d041e3eba9058"
   },
-  "speedup": {
-    "numpy": 4.007911826636741,
-    "c": 1.1748642850549704
+  "empirical": {
+    "ercot": {
+      "rows": 8760,
+      "filled_hours": 48,
+      "mean_demand": 55702.863812785385,
+      "peak_demand": 83597.0,
+      "peak_net": 69167.0,
+      "min_net": 9586.0,
+      "mean_net": 34857.05901826484,
+      "max_up_ramp": 15940.0,
+      "vre_share": 0.374232191446786,
+      "first_hours": 24,
+      "scipy_path_model": {
+        "cost": 16653.85513,
+        "hull_cost": 16333.570470909091
+      },
+      "abs_error": {
+        "cost": 1.8189894035458565e-11,
+        "hull_cost": 0.0
+      },
+      "scuc": {
+        "balance_error": 7.460698725481052e-14,
+        "reserve_shortfall": 1.3322676295501878e-15,
+        "make_whole": 269.49090909089057,
+        "pricing_gap": 5.4569682106375694e-12,
+        "cost": 16653.85512999998,
+        "hull_cost": 16333.570470909091,
+        "dual_bound": 16333.570470909086,
+        "uplift": 269.4909090908964,
+        "cuts": 20,
+        "pricing_iterations": 12
+      }
+    },
+    "pjm": {
+      "rows": 8760,
+      "filled_hours": 28,
+      "mean_demand": 96255.02933789954,
+      "peak_demand": 160560.0,
+      "peak_net": 150466.0,
+      "min_net": 54318.0,
+      "mean_net": 89771.38424657534,
+      "max_up_ramp": 9527.0,
+      "vre_share": 0.06735902670148919,
+      "first_hours": 168,
+      "scipy_path_model": {
+        "cost": 790084.86854,
+        "hull_cost": 790084.86854
+      },
+      "abs_error": {
+        "cost": 0.0,
+        "hull_cost": 0.0
+      },
+      "scuc": {
+        "balance_error": 0.0,
+        "reserve_shortfall": 1.7763568394002505e-15,
+        "make_whole": 3.4924596548080444e-10,
+        "pricing_gap": 4.656612873077393e-10,
+        "cost": 790084.86854,
+        "hull_cost": 790084.86854,
+        "dual_bound": 790084.8685399996,
+        "uplift": 4.656612873077393e-10,
+        "cuts": 0,
+        "pricing_iterations": 1
+      }
+    }
   },
   "scipy_uc_oracle": {
     "integer": 2223.31,
     "hull": 2056.754,
-    "uplift": 166.55600000000004
+    "uplift": 166.55600000000004,
+    "integer_abs_error": 0.0,
+    "hull_abs_error": 4.547473508864641e-13
+  },
+  "workload": {
+    "rows": 105216,
+    "missing": 222,
+    "extreme": 3,
+    "hours": 104991,
+    "padding": 1,
+    "scale": 0.06013920385376437,
+    "branches": 186,
+    "non_islanding": 177,
+    "selected": [
+      7,
+      50,
+      35,
+      37,
+      140,
+      96,
+      30,
+      95,
+      92,
+      93,
+      32,
+      97,
+      98,
+      162,
+      89,
+      138
+    ],
+    "tests": 312453216,
+    "inputs_sha256": "4b831b29170b6e1aed2635dd5d1c6349a8722ff40a49f709d34678c8ee6d5c2d",
+    "max_factor_error": {
+      "ptdf": 3.4861002973229915e-14,
+      "lodf": 6.283862319378386e-14
+    }
+  },
+  "kernel": "screen_tile",
+  "warmups": 2,
+  "samples_ns": {
+    "numpy": [
+      220915708,
+      220269000,
+      220188250,
+      220177208,
+      221209791,
+      228035916,
+      222014917
+    ],
+    "c": [
+      13750000,
+      13845000,
+      13975000,
+      14049000,
+      14009000,
+      14048000,
+      14085000
+    ],
+    "rust": [
+      11540000,
+      11239042,
+      11305542,
+      11359667,
+      11186041,
+      11184750,
+      11218416
+    ],
+    "R": [
+      659000000,
+      699000000,
+      653000000,
+      661000000,
+      652000000,
+      652000000,
+      652000000
+    ]
+  },
+  "median_ms": {
+    "numpy": 220.915708,
+    "c": 14.009,
+    "rust": 11.239042,
+    "R": 653.0
+  },
+  "sha256_le_f64": {
+    "numpy": "55eb3ea43cc3f2779e8beeaa95c0c7fc7a289f99c413db354ec28d51772731c0",
+    "c": "55eb3ea43cc3f2779e8beeaa95c0c7fc7a289f99c413db354ec28d51772731c0",
+    "rust": "55eb3ea43cc3f2779e8beeaa95c0c7fc7a289f99c413db354ec28d51772731c0",
+    "R": "55eb3ea43cc3f2779e8beeaa95c0c7fc7a289f99c413db354ec28d51772731c0"
+  },
+  "max_abs_mw_vs_numpy": {
+    "numpy": 0.0,
+    "c": 0.0,
+    "rust": 0.0,
+    "R": 0.0
+  },
+  "violations": 730419,
+  "speedup": {
+    "numpy": 19.656097735020477,
+    "c": 1.2464585504707608,
+    "rust": 1.0,
+    "R": 58.101037437176586
   }
 }

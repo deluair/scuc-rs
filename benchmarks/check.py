@@ -1,5 +1,8 @@
-"""Independent two-hour UC oracle and full contingency array parity."""
+"""Exercise public cases, cross-check profiles and time the shared N-1 screen."""
+import csv
+import gzip
 import hashlib
+from datetime import datetime, timedelta
 import json
 import platform
 import statistics
@@ -63,8 +66,10 @@ def unit_check():
         [result["cost"], result["hull_cost"], result["dual_bound"], result["uplift"],
          profits.max() - actual, result["plants"][0]["make_whole"]],
         [integer.fun, hull.fun, hull.fun, integer.fun-hull.fun,
-         integer.fun-hull.fun, max(-actual, 0)], atol=1e-6, rtol=0)
-    return dict(integer=integer.fun, hull=hull.fun, uplift=integer.fun-hull.fun)
+         integer.fun-hull.fun, max(-actual, 0)], atol=1e-10, rtol=0)
+    return dict(integer=integer.fun, hull=hull.fun, uplift=integer.fun-hull.fun,
+                integer_abs_error=abs(result["cost"]-integer.fun),
+                hull_abs_error=abs(result["hull_cost"]-hull.fun))
 
 
 def network():
@@ -101,52 +106,203 @@ def network():
         remaining[outage] = 0
         angles = solve(incidence.T @ remaining, net, assume_a="pos")
         np.testing.assert_allclose(base + base[outage]*row, remaining @ angles,
-                                   rtol=0, atol=1e-8)
-    return base, lodf, base[valid, None]
+                                   rtol=0, atol=1e-10)
+    # Check Rust's topology conversion with taps, parallel lines and a nonzero slack.
+    lines = [dict(from_bus=int(r[0])-1, to=int(r[1])-1, reactance=r[3],
+                  tap=r[8] or 1, normal=200, emergency=250) for r in branches]
+    for line in lines:
+        line["from"] = line.pop("from_bus")
+    grid = TARGET / "grid.json"
+    grid.write_text(json.dumps(dict(buses=len(buses), slack=int(slack),
+                                    lines=lines, outages=valid.tolist())))
+    factors = json.loads(subprocess.check_output(["target/release/scuc-cli", "factors", grid]))
+    err = dict(ptdf=float(abs(np.delete(factors["ptdf"], slack, axis=1)-ptdf).max()),
+               lodf=float(abs(factors["lodf"]-lodf).max()))
+    assert max(err.values()) < 1e-10, err
+    # Redistribute scaled load, net conventional generation and renewables
+    # separately. Split in-service generator buses into two reproducible groups.
+    def sensitivity(weights):
+        return ptdf @ np.delete(weights, slack)
+    load = sensitivity(buses[:, 2]/buses[:, 2].sum())
+    conventional = np.zeros(len(buses))
+    np.add.at(conventional, gen[:, 0].astype(int)-1, gen[:, 1]*gen[:, 7])
+    thermal = sensitivity(conventional/conventional.sum())
+    active = np.unique(gen[gen[:,7]==1,0].astype(int)-1)
+    def split(group):
+        return sensitivity(np.isin(np.arange(len(buses)), group)/len(group))
+    wind, solar = split(active[::2]), split(active[1::2])
+    selected = np.argsort(-abs(base[valid]))[:16]
+    return (base, thermal-load, wind-thermal, solar-thermal, buses[:, 2].sum(), lodf[selected],
+            valid[selected], err, len(valid))
 
 
 def version(*args):
-    return subprocess.check_output(args, text=True).splitlines()[0]
+    return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT).splitlines()[0]
+
+
+def digest(file):
+    return hashlib.sha256(file.read_bytes()).hexdigest()
+
+
+def prepare():
+    base, gross, wind, solar, mw, h, outages, err, valid = network()
+    raw = np.genfromtxt("data/balance.csv.gz", delimiter=",", skip_header=1,
+                        usecols=(2, 3, 4))
+    clean = raw[np.isfinite(raw).all(axis=1)]
+    obs = clean[clean[:, 0] < 300000]
+    scale = mw / obs[:, 0].mean()
+    # Pack complete tiles, zero filling at most 15 unused hours.
+    t = len(obs)
+    f = np.zeros(((t+15)//16*16, len(base)))
+    f[:t] = scale*(obs @ np.array([gross, wind, solar]))
+    limits = np.maximum(150., 1.75*abs(base))
+    file = TARGET / "flows.bin"
+    with file.open("wb") as stream:
+        limits.tofile(stream)
+        np.column_stack((outages, h)).tofile(stream)
+        f.reshape(-1, 16, len(base)).transpose(0, 2, 1).tofile(stream)
+    assert (len(raw),len(clean),t) == (105216,104994,104991)
+    return f, limits, outages, h, dict(
+        rows=len(raw), missing=len(raw)-len(clean), extreme=len(clean)-t,
+        hours=t, padding=len(f)-t, scale=scale, branches=len(base),
+        non_islanding=valid, selected=outages.tolist(), tests=t*h.size,
+        inputs_sha256=digest(file), max_factor_error=err)
+
+
+def bench():
+    f, limits, outages, h, info = prepare()
+    n, k = len(limits), len(h)
+    file = TARGET / "flows.bin"
+    runs, hashes, errors = {}, {}, {}
+    # NumPy uses contiguous time vectors and reuses two output buffers.
+    base = f.T.copy()
+    scratch = np.empty(len(f))
+    out = np.empty((k, len(f)))
+    runs["numpy"] = []
+    for run in range(9):
+        start = time.perf_counter_ns()
+        for peak, row, index in zip(out, h, outages):
+            peak.fill(-np.inf)
+            lost = base[index]
+            for line, factor, limit in zip(base, row, limits):
+                np.multiply(lost, factor, out=scratch)
+                np.add(scratch, line, out=scratch)
+                np.abs(scratch, out=scratch)
+                np.subtract(scratch, limit, out=scratch)
+                np.maximum(peak, scratch, out=peak)
+        elapsed = time.perf_counter_ns()-start
+        if run >= 2:
+            runs["numpy"].append(elapsed)
+    ref = out.reshape(k, -1, 16).transpose(1, 0, 2).copy().ravel()
+    assert np.isfinite(ref).all()
+    hashes["numpy"] = hashlib.sha256(ref.tobytes()).hexdigest()
+    errors["numpy"] = 0.
+    for lang, exe in [("c", ["target/reference"]), ("rust", ["target/release/flow-bench"]),
+                      ("R", ["Rscript", "--vanilla", "benchmarks/reference.R"])]:
+        path = TARGET / (lang + ".bin")
+        raw = subprocess.check_output([*exe, str(n), str(k), file, path], text=True)
+        runs[lang] = list(map(int, raw.splitlines()))
+        hashes[lang] = digest(path)
+        values = np.fromfile(path)
+        assert values.shape == ref.shape and len(runs[lang]) == 7
+        errors[lang] = float(abs(values-ref).max())
+        assert errors[lang] <= 1e-10 and hashes[lang] == hashes["numpy"]
+        print(lang, runs[lang], flush=True)
+    assert 0 < (out[:, :info["hours"]]>1e-6).sum() < k*info["hours"]
+    medians = {k: statistics.median(v)/1e6 for k,v in runs.items()}
+    return dict(workload=info, kernel="screen_tile", warmups=2, samples_ns=runs,
+                median_ms=medians, sha256_le_f64=hashes, max_abs_mw_vs_numpy=errors,
+                violations=int((out[:, :info["hours"]]>1e-6).sum()),
+                speedup={k: v/medians["rust"] for k,v in medians.items()})
+
+
+def empirical():
+    from oracle import oracle
+    fleet = Path("data/fleet.json")
+    cfg = json.loads(fleet.read_text())
+    summary = {}
+    history = {"ERCO": [], "PJM": []}
+    with gzip.open("data/balance.csv.gz", "rt") as source:
+        for row in csv.DictReader(source):
+            history[row["area"]].append(row)
+    for area, hours in [("ercot", 24), ("pjm", 168)]:
+        path = Path(f"data/{area}_hourly_2025.csv")
+        gross, wind, solar, vre = np.loadtxt(path, skiprows=1, delimiter=",",
+                                              usecols=(2,3,4,5)).T
+        assert len(gross) == 8760
+        code, offset = ("ERCO", 7) if area == "ercot" else ("PJM", 6)
+        assert len(history[code]) == 52608
+        filled = 0
+        with path.open() as source:
+            for i, (row, original) in enumerate(zip(csv.DictReader(source), history[code][-8760:], strict=True)):
+                stamp = datetime.strptime(original["utc_end"], "%m/%d/%Y %I:%M:%S %p")
+                assert stamp - timedelta(hours=offset) == datetime.fromisoformat(row["lst_timestamp"])
+                assert int(row["hour_idx"]) == i
+                fields = ("demand_mw", "wind_mw", "solar_mw")
+                filled += any(not original[k] for k in fields)
+                for k in fields:
+                    if original[k]:
+                        assert float(original[k]) == float(row[k])
+        np.testing.assert_allclose(wind+solar, vre, atol=1e-10, rtol=0)
+        net = gross-vre
+        result = json.loads(subprocess.check_output(
+            ["target/release/scuc-cli", "profile", fleet, path, "0", str(hours)]))
+        p, s, r = [np.array([plant[k] for plant in result["plants"]])
+                   for k in ("mw", "spin", "supplemental")]
+        d = cfg["scale"]*net[:hours]
+        spin = gross[:hours]*cfg["scale"]*cfg["spin_fraction"]
+        total = gross[:hours]*cfg["scale"]*cfg["total_fraction"]
+        np.testing.assert_allclose(p.sum(axis=0), d, atol=1e-10, rtol=0)
+        assert (s.sum(axis=0) >= spin-1e-10).all()
+        assert ((s+r).sum(axis=0) >= total-1e-10).all()
+        assert np.max(abs(p[0]-d*cfg["shares"][0])) <= 22+1e-10
+        for plant, spec in zip(result["plants"], cfg["plants"], strict=True):
+            revenue = (np.dot(plant["mw"], np.array(result["energy_price"])[:, spec["bus"]])
+                       + np.dot(plant["spin"], result["spin_price"])
+                       + np.dot(plant["supplemental"], result["supplemental_price"]))
+            assert abs(revenue - plant["cost"] - plant["profit"]) <= 1e-7
+            assert plant["make_whole"] == max(0, -plant["profit"])
+        for total_key, key in [("make_whole", "make_whole"), ("uplift", "lost_opportunity")]:
+            assert abs(sum(p[key] for p in result["plants"]) - result[total_key]) <= 1e-10
+        assert 0 <= result["pricing_gap"] <= 1e-6
+        assert result["dual_bound"] <= result["hull_cost"] <= result["cost"]+1e-6
+        if area == "ercot":
+            assert result["cuts"] > 0 and result["uplift"] > 0
+        reference = oracle(cfg, d, spin, total)
+        errors = {key: abs(result[key]-value) for key,value in reference.items()}
+        assert max(errors.values()) <= 1e-10, errors
+        summary[area] = dict(rows=len(net), filled_hours=filled, mean_demand=gross.mean(), peak_demand=gross.max(),
+                             peak_net=net.max(), min_net=net.min(), mean_net=net.mean(),
+                             max_up_ramp=np.diff(net).max(), vre_share=vre.sum()/gross.sum(),
+                             first_hours=hours, scipy_path_model=reference, abs_error=errors,
+                             scuc={k:v for k,v in result.items() if not isinstance(v,list)})
+    return summary
 
 
 def main():
     if sys.byteorder != "little" or not __debug__:
         raise RuntimeError("run on a little-endian host with assertions enabled")
+    for line in Path("data/SHA256SUMS").read_text().splitlines():
+        sha, name = line.split()
+        assert digest(Path(name)) == sha, name
     oracle = unit_check()
-    base, lodf, lost = network()
-    inputs = TARGET / "flows.bin"
-    np.r_[base, np.column_stack((lost, lodf)).ravel()].tofile(inputs)
-    out = np.empty_like(lodf)
-    runs = {"numpy": []}
-    for run in range(16):
-        start = time.perf_counter_ns()
-        for _ in range(2000):
-            np.multiply(lost, lodf, out=out)
-            np.add(base, out, out=out)
-        elapsed = time.perf_counter_ns()-start
-        if run >= 5:
-            runs["numpy"].append(elapsed)
-    assert np.isfinite(out).all()
-    digest = hashlib.sha256(out.tobytes()).hexdigest()
-    hashes = {"numpy": digest}
-    for lang, exe in [("c", "target/reference"), ("rust", "target/release/flow-bench")]:
-        path = TARGET / (lang + ".bin")
-        times = subprocess.check_output([exe, str(len(base)), inputs, path], text=True)
-        runs[lang] = list(map(int, times.splitlines()))
-        hashes[lang] = hashlib.sha256(path.read_bytes()).hexdigest()
-        assert hashes[lang] == digest and len(runs[lang]) == 11
-    medians = {k: statistics.median(v)/2000 for k, v in runs.items()}
-    report = dict(host=platform.platform(), cpu=version("sysctl", "-n", "machdep.cpu.brand_string")
+    stats = empirical()
+    for name, area in stats.items():
+        print(name, "state-network objective errors", area["abs_error"], flush=True)
+    report = dict(run_utc=time.strftime("%Y-%m-%dT%H:%M:%SZ",time.gmtime()), host=platform.platform(), cpu=version("sysctl", "-n", "machdep.cpu.brand_string")
                   if sys.platform == "darwin" else platform.machine(),
-                  rust=version("rustc", "-V"), clang=version("clang", "--version"),
+                  cores=int(version("sysctl", "-n", "hw.physicalcpu")) if sys.platform == "darwin" else None,
+                  ram_bytes=int(version("sysctl", "-n", "hw.memsize")) if sys.platform == "darwin" else None,
+                  rust=version("rustc","-V"), clang=version("clang","--version"),
                   python=platform.python_version(), numpy=np.__version__, scipy=scipy.__version__,
-                  case=MATPOWER, lines=len(base), non_islanding_outages=len(lost),
-                  kernel="post_flows", warmups=5, batch_size=2000, batch_ns=runs,
-                  median_ns_per_sweep=medians, sha256_le_f64=hashes,
-                  speedup={k: medians[k]/medians["rust"] for k in ("numpy", "c")},
-                  scipy_uc_oracle=oracle)
-    Path("benchmarks/results.json").write_text(json.dumps(report, indent=2)+"\n")
-    print(medians, report["speedup"], oracle)
+                  R=version("Rscript","--version"), topology=MATPOWER, generator=PGLIB,
+                  flags=dict(rust="release -C target-cpu=native", c="-O3 -mcpu=native -ffp-contract=off -pthread"),
+                  workers=dict(rust=4, c=4, numpy=1, R=1),
+                  inputs={p.name:digest(p) for p in [*Path("data").glob("*.csv*"),
+                          Path("data/fleet.json"),TARGET/"case118.m",TARGET/"2020-01-27.json"]},
+                  empirical=stats, scipy_uc_oracle=oracle, **bench())
+    (TARGET / "results.json").write_text(json.dumps(report, indent=2)+"\n")
+    print(report["median_ms"],report["speedup"])
 
 
 if __name__ == "__main__":

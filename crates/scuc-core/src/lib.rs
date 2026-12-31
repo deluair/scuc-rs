@@ -1,4 +1,8 @@
 //! Hourly preventive DC unit commitment and plant convex-hull pricing.
+mod grid;
+mod profile;
+pub use grid::{Branch, Grid};
+pub use profile::Profile;
 mod model;
 mod plant;
 mod system;
@@ -72,6 +76,10 @@ pub struct Dispatch {
 }
 #[derive(Serialize)]
 pub struct Report {
+    pub balance_error: f64,
+    pub reserve_shortfall: f64,
+    pub make_whole: f64,
+    pub pricing_gap: f64,
     pub cost: f64,
     pub hull_cost: f64,
     pub dual_bound: f64,
@@ -91,5 +99,57 @@ pub fn post_flows(base: &[f64], lodf: &[f64], lost: f64, out: &mut [f64]) {
     assert_eq!(base.len(), out.len());
     for i in 0..base.len() {
         out[i] = base[i] + lost * lodf[i]
+    }
+}
+
+/// Number of consecutive hours packed together per branch in a screening tile.
+pub const TILE: usize = 16;
+/// Maximum signed emergency excess (MW) per hour for one outage. A nonpositive
+/// maximum certifies every monitored line. Inputs are finite, validated factors.
+/// Pack short horizons by zero padding unused lanes and ignoring their results.
+#[inline]
+pub fn screen_tile(
+    base: &[[f64; TILE]],
+    lodf: &[f64],
+    lost: &[f64; TILE],
+    limits: &[f64],
+) -> [f64; TILE] {
+    assert_eq!(base.len(), lodf.len());
+    assert_eq!(base.len(), limits.len());
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use std::arch::aarch64::*;
+        // SAFETY: NEON is enabled. All loads/stores cover two consecutive
+        // lanes of a 16-element array, and require no extra alignment.
+        unsafe {
+            let mut peak = [vdupq_n_f64(f64::NEG_INFINITY); TILE / 2];
+            // Negate the lost flow once per tile. FABD then evaluates
+            // |base - (-lost * h)| without contracting the multiply.
+            let negated = lost.map(|v| -v);
+            let lost = negated.as_chunks::<2>().0;
+            for ((f, &h), &limit) in base.iter().zip(lodf).zip(limits) {
+                for ((p, a), b) in peak.iter_mut().zip(f.as_chunks::<2>().0).zip(lost) {
+                    let magnitude =
+                        vabdq_f64(vld1q_f64(a.as_ptr()), vmulq_n_f64(vld1q_f64(b.as_ptr()), h));
+                    *p = vmaxq_f64(*p, vsubq_f64(magnitude, vdupq_n_f64(limit)));
+                }
+            }
+            let mut result = [0.; TILE];
+            for (a, p) in result.as_chunks_mut::<2>().0.iter_mut().zip(peak) {
+                vst1q_f64(a.as_mut_ptr(), p);
+            }
+            result
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        let mut peak = [f64::NEG_INFINITY; TILE];
+        for ((f, &h), &limit) in base.iter().zip(lodf).zip(limits) {
+            for j in 0..TILE {
+                let excess = (f[j] + h * lost[j]).abs() - limit;
+                peak[j] = peak[j].max(excess);
+            }
+        }
+        peak
     }
 }

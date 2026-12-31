@@ -167,3 +167,33 @@ fn initial_ramp_and_reserve_prices() {
     c.plants[0].modes[0].ramp_down = 5.;
     assert!(solve(&c).is_err());
 }
+
+#[test]
+fn invalid_fleet_and_overflow_are_errors() {
+    let mut c = case(&[5.]);
+    c.plants[0].modes[0].blocks[1].1 = 1.;
+    assert!(solve(&c).is_err());
+    let mut c = case(&[5.]);
+    c.plants[0].modes[0].min_down = usize::MAX;
+    c.plants[0].modes[0].initial_hours = i32::MIN;
+    assert!(solve(&c).is_err());
+    let mut c = case(&[5.]);
+    c.demand[0] = vec![f64::MAX; 2];
+    assert!(solve(&c).is_err());
+    c.demand[0] = vec![f64::NAN];
+    assert!(solve(&c).is_err());
+}
+
+#[test]
+fn latest_shutdown_beats_older_cold_band() {
+    let mut c = case(&[5., 0., 0., 5.]);
+    let u = &mut c.plants[0].modes[0];
+    u.min_up = 1;
+    // Nonmonotone fees expose formulations that select the cheapest eligible history.
+    u.starts = vec![(2, 500.), (4, 200.), (12, 50.)];
+    let r = solve(&c).unwrap();
+    close(r.cost, 2. * 897.29 + 50. + 500.);
+    close(r.uplift, r.plants[0].lost_opportunity);
+    close(r.make_whole, r.plants[0].make_whole);
+    close(r.pricing_gap, r.hull_cost - r.dual_bound);
+}

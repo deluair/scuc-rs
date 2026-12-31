@@ -1,17 +1,39 @@
 # scuc-rs
 
-Hourly preventive security-constrained unit commitment and convex-hull pricing in Rust. The library builds sparse MILPs and LPs for HiGHS. The CLI reads one JSON case from stdin and writes dispatch, nodal energy prices, system reserve prices and plant settlements as JSON.
+Solve hourly preventive DC security-constrained unit commitment and compute plant convex-hull prices with HiGHS. The Rust library and CLI report dispatch, reserve awards, energy and reserve prices, lost opportunity, make-whole payments and feasibility diagnostics.
 
 ## Run locally
 
-Use a recent stable Rust toolchain with rustfmt and Clippy, CMake, a C++ compiler, Clang with libclang, curl and uv. The first verification downloads dependencies and two digest-checked cases.
+Use recent stable Rust with rustfmt and Clippy, Clang and libclang, CMake, curl, Rscript, and Python with NumPy and SciPy. If CMake is missing, the script uses uv to install it under target/. Set `PYTHON` to a Python executable to override the staged environment. First verification downloads two digest-pinned test cases. All checks run locally.
 
 ```sh
-scripts/verify.sh
+./scripts/verify.sh
+target/release/scuc-cli profile data/fleet.json data/ercot_hourly_2025.csv 0 24
+target/release/scuc-cli profile data/fleet.json data/pjm_hourly_2025.csv 0 168
+target/release/scuc-cli factors target/grid.json > target/network.json
+target/release/scuc-cli target/ct.json
 target/release/scuc-cli < target/ct.json
 ```
 
-The verification script generates this two-hour boundary case using [PGLib-UC generator 101_CT_1](https://github.com/power-grid-lib/pglib-uc/blob/39a7f38cf4703de92f0291f0c873c2e98c789301/rts_gmlc/2020-01-27.json) at minimum output. Its integer cost is 2,223.31 and its convex-hull cost is 2,056.754. The demand is a test condition, not an observed system load.
+The last two commands solve the same two-hour boundary case with [PGLib-UC generator 101_CT_1](https://github.com/power-grid-lib/pglib-uc/blob/39a7f38cf4703de92f0291f0c873c2e98c789301/rts_gmlc/2020-01-27.json). Verification generates both example JSON inputs.
+
+## What the hourly data show
+
+The [2025 files](data/MANIFEST.md) contain 8,760 hours each. Net load subtracts wind and solar from demand. Wind and solar share is total production divided by total demand over the year. The supplied profiles include fills for 48 ERCOT and 28 PJM hours with missing EIA readings.
+
+| 2025 area | Mean demand MW | Peak demand MW | Mean net MW | Peak net MW | Largest 1 h net rise MW | Wind and solar share |
+|---|---:|---:|---:|---:|---:|---:|
+| ERCOT | 55,702.86 | 83,597 | 34,857.06 | 69,167 | 15,940 | 37.42% |
+| PJM | 96,255.03 | 160,560 | 89,771.38 | 150,466 | 9,527 | 6.74% |
+
+ERCOT had the larger single-hour rise in net load despite its smaller demand peak. To exercise commitment, [fleet.json](data/fleet.json) scales MW by 0.001, assigns net load 25% and 75% across two buses and requires 2% spinning and 5% combined reserve against scaled gross demand. Three illustrative plants serve two parallel 15 MW circuits with 22 MW emergency ratings. Costs are in model currency. These are simulations using measured profiles. The fleet, limits and prices are hypothetical.
+
+| Window starting January 1 | Integer cost | Hull cost | Lost opportunity | Make-whole | Cuts | Pricing iterations |
+|---|---:|---:|---:|---:|---:|---:|
+| ERCOT 24 h | 16,653.85513 | 16,333.57047 | 269.49091 | 269.49091 | 20 | 12 |
+| PJM 168 h | 790,084.86854 | 790,084.86854 | 0.00000 | 0.00000 | 0 | 1 |
+
+[Independent SciPy formulation](benchmarks/oracle.py) uses time-expanded on/off paths and checks both objectives to 1e-10 absolute error. It relies on full ramp capability and empty trajectories in this example. SciPy and Rust both use HiGHS. The small cases exercise the formulations and do not establish performance on an ISO fleet.
 
 For a Rust application, add `scuc-core` as a path dependency on `crates/scuc-core` and `serde_json` version 1.
 
@@ -21,6 +43,12 @@ fn schedule(json: &str) -> Result<scuc_core::Report, String> {
     scuc_core::solve(&case)
 }
 ```
+
+### CSV and network inputs
+
+`Profile::window(reader, first, hours)` reads zero-based contiguous `hour_idx`, `demand_mw`, and either `vre_mw` or both `wind_mw` and `solar_mw`. A reported total and complete components must agree within 1e-6 MW. Empty cells, NA, N/A, NaN, null and a period are missing. Unresolved gaps in the requested window, negative readings, nonfinite values and incomplete windows fail with an error. Net load may be negative. The compressed six-year history has a separate raw schema for the benchmark.
+
+`Grid::factors()` accepts `buses`, `slack`, and `lines` with zero-based `from` and `to`, positive `reactance`, `tap` (1 for ordinary branches), `normal` and `emergency`. It builds PTDFs by SVD of the reduced nodal matrix, rejects relative singular values at or below 1e-12, and checks the incidence residual. Specify `outages` to select lines. The default requests all lines. An islanding or ill-conditioned outage is an error. Use the resulting object as the case's `network`.
 
 ### Input conventions
 
@@ -48,26 +76,33 @@ Initial residual obligations supplement truncated windows. Start and next-stop c
 
 For net injections $q$, calculate $f=Hq$. The separator adds violated two-sided limits on $f_l+L_{kl}f_k$ and on base flows. It re-solves between batches of cuts, including during pricing.
 
-[Plant-level Dantzig–Wolfe pricing](https://arxiv.org/abs/2012.13331) starts with the integer schedule. The LP master mixes complete feasible schedules. Each plant MILP minimizes cost less energy and reserve revenue. Negative reduced costs add schedules until none is below −0.000001. When the compact LP closes the integer gap, the same plant best-response checks certify its prices directly.
+[Plant-level Dantzig–Wolfe pricing](https://arxiv.org/abs/2012.13331) starts with the integer schedule. The LP master mixes feasible schedules. It retains continuous redispatch for the incumbent binary pattern by scaling its bounds and local constraints by the mixing weight. This lets the first master price marginal energy and reserves. Each plant MILP minimizes cost less energy and reserve revenue. Negative reduced costs add schedules until none is below −0.000001. When the compact LP closes the integer gap, the same plant best-response checks certify its prices directly.
 
-`dual_bound` includes residual negative reduced costs. `uplift` sums best attainable profit less dispatched profit. Each plant also reports `make_whole = max(0, -profit)`. These measures differ. With binding transmission or reserve inequalities, the system duality gap can also include the value of unused capacity at the quoted prices.
+`dual_bound` accounts for residual negative reduced costs using the plant MILP lower bounds. `uplift` sums best attainable profit less dispatched profit. Each plant also reports `make_whole = max(0, -profit)`. These measures differ. With binding transmission or reserve inequalities, the system duality gap can also include the value of unused capacity at the quoted prices.
 
-## Measured kernel performance
+## Same-host security screening
 
-[Recorded run and checksums](benchmarks/results.json) on Apple M5 Max, Rust 1.98.1 and Apple Clang 21.0.0. Each sweep computes all 177 non-islanding outages across 186 branches of [MATPOWER case118](https://github.com/MATPOWER/matpower/blob/244995c665425097404df6e929fade55d53b7b3c/data/case118.m). Median of 11 in-process batches of 2,000 sweeps after five warmup batches.
+[Recorded run](benchmarks/results.json) on Apple M4, 10 cores, 16 GiB, macOS arm64. Each kernel computes the largest signed emergency excess across all 186 branches for each hour and selected outage. The solver can skip line-by-line cut construction when this maximum is within tolerance.
 
-| Implementation | ns per sweep | Time / Rust |
-|---|---:|---:|
-| Rust release | 3,228.458 | 1.00× |
-| Clang -O3, contraction disabled | 3,793.000 | 1.17× |
-| NumPy, preallocated output | 12,939.375 | 4.01× |
+<!-- timing -->
+| Engine | Workers | Median ms | Time / Rust | Max abs difference vs NumPy (MW) |
+|---|---:|---:|---:|---:|
+| Rust release | 4 | 11.239042 | 1.000× | 0 |
+| Clang C | 4 | 14.009000 | 1.246× | 0 |
+| Python / NumPy | 1 | 220.915708 | 19.656× | 0 |
+| R | 1 | 653.000000 | 58.101× | 0 |
+<!-- end timing -->
 
-All output bytes matched. Timings exclude input preparation, process launch, limit checks, cut construction and solver time. SciPy separately re-solves each outage and checks the two-hour integer and hull objectives. Run `scripts/verify.sh` to regenerate the local results.
+Each median covers seven in-process sweeps after two warmups. Rust and C use four workers, the same 16-hour tiles, native CPU optimization and separate multiply and add. Thread creation is timed. Rust uses NEON on arm64 with a portable fallback. C uses Clang `-O3 -mcpu=native -ffp-contract=off`. NumPy and base R each use a single process with vectorized time series. Ratios reflect these worker counts. Timings exclude startup, I/O, case construction, packing, cut insertion and optimization. They measure the screening kernel only. All four output arrays have identical SHA-256 hashes.
+
+The [EIA-930 history](data/MANIFEST.md) supplies 104,991 complete, screened observations from 2020–2025. The benchmark maps them to [MATPOWER case118](https://github.com/MATPOWER/matpower/blob/244995c665425097404df6e929fade55d53b7b3c/data/case118.m) for a reproducible stress test. It scales mean demand to case118 load, allocates gross demand and thermal supply in proportion to the case loads and generation, and distributes wind and solar equally over alternating generator buses. Emergency limits are the larger of 150 MW and 1.75 times the absolute original branch flow. These choices describe a test network.
+
+The 16 largest absolute original flows among 177 non-islanding outages produce 312,453,216 monitored line checks. Of 1,679,856 hour-outage pairs, 730,419 exceeded an emergency limit. One zero-filled padding hour is timed and checked for parity but excluded from counts. Verification also rebuilds and solves the DC equations independently for all 177 outages. Run `./scripts/verify.sh --record` to replace the results and timing table. A normal run writes target/results.json and checks the published table.
 
 ## Scope
 
-The network is lossless DC with fixed injections after outages. Islanding events, corrective redispatch, offline quick-start reserve and AC feasibility require separate models. The caller supplies physically consistent sensitivities. Trajectories are fixed per mode. No startup can begin before the horizon, and terminal obligations beyond the horizon are truncated.
+The network is lossless DC with fixed injections after outages. Islanding, corrective redispatch, offline quick-start reserve, losses, storage, demand response and AC feasibility require separate models. Each mode has a fixed trajectory. No startup can begin before the horizon, and terminal obligations are truncated. Window selection does not carry state from an earlier solve.
 
-Prices implement a convex-hull market model. Individual ISO tariff rules and MISO settlement adjustments are outside scope. The solver returns an error on nonoptimal solves or after 10,000 pricing iterations. Validation includes 24- and 168-hour single-unit cases. Large-fleet solve times and operational readiness remain unverified.
+Convex-hull pricing does not implement individual ISO tariff adjustments or certify the minimum of a separate make-whole objective. The solver returns an error on nonoptimal solves, failed residual checks or after 10,000 pricing iterations. Diagnostics report maximum absolute energy imbalance, maximum reserve deficit and the pricing upper minus lower bound. MILP and cut tolerances differ from the benchmark's numerical parity threshold. Runtime can grow substantially with fleet size, congestion and degeneracy.
 
-MIT license. Verification runs locally.
+MIT license for the code.

@@ -1,23 +1,28 @@
 # Codebase ledger
 
-## 2026-12-30 | Verified locally on main
+## 2026-12-31 · SCUC v2
 
-| Path | Responsibility and invariant |
+| Path | Responsibility and checks |
 |---|---|
-| `crates/scuc-core/src/lib.rs` | Public JSON types and allocation-free post-outage flow loop. LODF rows follow outage order. |
-| `model.rs` | Sparse rows and HiGHS solve. Accept only optimal status. |
-| `plant.rs` | First 3T columns project energy, spinning and supplemental reserves. Mode occupancy includes transition paths. Startup bands use half-open lag intervals. |
-| `system.rs` | Commitment and schedule master share system rows. Separate base and outage limits on both solutions. Recheck plant profits even when compact bounds coincide. |
-| `crates/scuc-cli/src` | JSON stdin/stdout and independent in-process timing binary. |
-| `benchmarks/check.py` | Digest-pinned PGLib-UC and MATPOWER inputs, SciPy oracles, C and Rust parity, local timing receipts. |
+| `crates/scuc-core/src/lib.rs` | Public types, scalar post-flow API and 16-hour screening kernel. AArch64 uses NEON absolute differences. Other targets use the scalar definition. |
+| `grid.rs` | Positive-reactance DC topology, slack removal, rank-revealing SVD, PTDF conservation check and guarded LODF denominators. |
+| `profile.rs` | Contiguous CSV windows, missing-value handling, consistent renewable totals, scaled bus allocations and gross-demand reserves. |
+| `model.rs` | Sparse HiGHS interface, optimal status and finite solution checks, MILP lower bounds and scaled fixed-commitment dispatch polytope. |
+| `plant.rs` | First 3T columns project energy and reserve products. Lag bands are half-open. Transition paths consume occupancy. Per-product caps scale with commitment. |
+| `system.rs` | Integer commitment, screened lazy cuts, compact certificate or schedule master and plant best responses. Check balance, reserve adequacy and pricing bounds. |
+| `crates/scuc-cli/src` | Case files and stdin, profile and factors commands, scoped parallel benchmark driver. |
+| `data/`, `scripts/extract.py` | [Input inventory](../data/MANIFEST.md), upstream hashes and six-year extraction. Separate complete historical snapshots from contiguous commitment windows. |
+| `benchmarks/check.py`, `oracle.py` | SciPy state-network and enumeration objectives, independent DC contingency solves, data alignment and output parity. |
+| `benchmarks/reference.c`, `reference.R` | Pthread and vectorized R implementations of maximum signed emergency overload. |
+| `scripts/verify.sh`, `benchmarks/report.py` | Local release checks and fresh timing receipt. Only `--record` updates the published JSON and README table. |
 
-`scripts/verify.sh` exited 0. Formatting, release Clippy with warnings denied, six release integration tests, release binaries, Clang reference and the local workflow exclusion check passed.
+## Evidence
 
-- Startup lag boundaries, residual obligations, min-up/down, shutdown capability, paired trajectories, directed switches, reserve substitution and prices, initial ramps, invalid self-LODF, parallel-line cuts and 24/168-hour dispatch passed.
-- SciPy enumeration reproduced integer cost 2,223.31, hull cost 2,056.754 and lost opportunity 166.556 within 0.000001 in the two-hour CT case. The [input source](https://github.com/power-grid-lib/pglib-uc/blob/39a7f38cf4703de92f0291f0c873c2e98c789301/rts_gmlc/2020-01-27.json) supplies generator characteristics.
-- Independent DC solves agreed within 0.00000001 MW for 177 non-islanding case118 outages. Rust, C and NumPy output hashes agreed. [Recorded environment, samples and digests](../benchmarks/results.json).
-- A week-long degenerate pricing master motivated the compact LP certificate. A failed two-line regression caught an oversized scratch buffer after a batching experiment. Both cases pass in the verified build.
+- The original benchmark repeated one case118 flow vector. The [current receipt](../benchmarks/results.json) covers 104,991 observations and 16 selected outages. Verification also checks the original 177 non-islanding outages against independent nodal solves.
+- In the first 24 ERCOT hours, the original schedule-only master took 234 iterations. Including feasible dispatch for the incumbent commitment and strengthening reserve bounds reduced that to 12. The integer and hull objectives agree with the SciPy state-network formulation within 1e-10. The 168-hour PJM window closes at the compact LP certificate.
+- The two-hour PGLib-UC generator test exercises a positive convexification gap. Eleven Rust integration tests cover lag bands including nonmonotone fees, initial state and ramp constraints, minimum durations, trajectory occupancy, directed switches, reserves, thermal cuts, long horizons, malformed inputs, topology rank, islands and vector screening.
+- Verification runs formatting, release Clippy with warnings denied, release tests, native builds, data and workflow checks, objective and settlement checks and four in-process timing runs of seven samples each.
 
-## Open limits
+## Remaining limitations
 
-2026-12-30, high priority for operational use. Fleet-scale branch-and-bound and column-generation runtime remain unmeasured. The kernel benchmark measures flow arithmetic only. No islanding model or market-specific tariff certification.
+Full ISO fleet solve time and tariff-specific settlement validation remain open. Network screening assumes preventive, fixed-injection DC outages. The dense SVD is intended for moderate networks. The historical stress mapping and the small illustrative dispatch fleet do not reconstruct actual ISO generation schedules.
