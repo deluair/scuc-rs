@@ -1,0 +1,9 @@
+[package]
+name = "scuc-core"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+highs = "2.4"
+serde = {version="1",features=["derive"]}
